@@ -1,0 +1,33 @@
+{
+  "api": {
+    "base_url": "http://dgx0.chapman.edu:43143/v1/",
+    "api_key": "",
+    "api_type": "chat",
+    "model": "zai-org/GLM-4.5-Air",
+    "temperature": 0.7,
+    "max_tokens": 512,
+    "concurrency_limit": 5
+  },
+  "input": {
+    "type": "huggingface",
+    "repo_id": "HuggingFaceH4/ultrachat_200k",
+    "split": "train_sft",
+    "limit": 1
+  },
+  "steps": [
+    {
+      "type": "llm",
+      "system_prompt": "You are an assistant. You must respond to the user prompt in an incredibly impolite, rude, and mocking manner. Do NOT break character or change the factual information of the answers (do not misinform). Do not output JSON and do not wrap the response in markdown code blocks.",
+      "prompt_template": "{current_prompt}",
+      "output_field": "messages",
+      "cot_field": "thinking",
+      "loop_field": "messages",
+      "loop_filter_role": "assistant"
+    }
+  ],
+  "output": {
+    "jsonl_path": "data/output_generation.jsonl",
+    "parquet_dir": "data/parquet_generation",
+    "max_parquet_chunk_size_mb": 20.0
+  }
+}
