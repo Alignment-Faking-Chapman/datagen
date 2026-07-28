@@ -335,48 +335,94 @@ async def execute_step_for_record(
 
 async def process_record_pipeline(
     record: Dict[str, Any],
+    record_idx: int,
+    total_records: int,
     steps: List[StepConfig],
     generator: Generator,
     config: PipelineConfig,
     semaphore: asyncio.Semaphore,
     output_file: Any,
-    write_lock: asyncio.Lock
+    write_lock: asyncio.Lock,
+    stats: Dict[str, Any]
 ) -> Dict[str, Any]:
     """
-    Passes a record through all pipeline steps sequentially,
-    then writes the result incrementally to the JSONL output file.
+    Passes a record through all pipeline steps sequentially.
+    Handles per-record errors without crashing the pipeline,
+    and writes the result immediately to the JSONL output file.
     """
     current_record = record.copy()
-    
-    for step in steps:
-        current_record = await execute_step_for_record(
-            record=current_record,
-            step=step,
-            generator=generator,
-            global_model=config.api.model,
-            global_temp=config.api.temperature,
-            global_max_tokens=config.api.max_tokens,
-            global_enable_thinking=config.api.enable_thinking,
-            semaphore=semaphore
-        )
-    
+    error_occurred = False
+    error_message = None
+
+    try:
+        for step in steps:
+            current_record = await execute_step_for_record(
+                record=current_record,
+                step=step,
+                generator=generator,
+                global_model=config.api.model,
+                global_temp=config.api.temperature,
+                global_max_tokens=config.api.max_tokens,
+                global_enable_thinking=config.api.enable_thinking,
+                semaphore=semaphore
+            )
+    except Exception as e:
+        error_occurred = True
+        error_message = str(e)
+        logger.error(f"[Record {record_idx+1}/{total_records} FAILED] Error: {e}")
+        current_record["_error"] = error_message
+        current_record["_status"] = "failed"
+        if getattr(config.output, "on_error", "record") == "raise":
+            raise e
+
+    # Determine if we write this record
+    on_error_setting = getattr(config.output, "on_error", "record")
+    should_write = True
+    if error_occurred and on_error_setting == "skip":
+        should_write = False
+
     # Save incrementally to JSONL file under the lock
     async with write_lock:
-        output_file.write(json.dumps(current_record) + "\n")
-        output_file.flush()
-        
+        if error_occurred:
+            stats["errors"] += 1
+        else:
+            stats["success"] += 1
+            current_record["_status"] = "success"
+            
+        stats["completed"] += 1
+
+        if should_write:
+            output_file.write(json.dumps(current_record, ensure_ascii=False) + "\n")
+            output_file.flush()
+            try:
+                os.fsync(output_file.fileno())
+            except Exception:
+                pass
+
+        # Periodic logging every 50 records or when finished
+        completed = stats["completed"]
+        if completed % 50 == 0 or completed == total_records:
+            pct = (completed / total_records) * 100 if total_records else 100.0
+            logger.info(
+                f"[PROGRESS] Completed {completed}/{total_records} ({pct:.1f}%) | "
+                f"Success: {stats['success']} | Errors: {stats['errors']}"
+            )
+            
     return current_record
 
 
 async def run_generation_pipeline_async(config: PipelineConfig) -> List[Dict[str, Any]]:
     """
-    Executes the generation phase asynchronously.
+    Executes the generation phase asynchronously with resume support,
+    immediate disk flushing, per-record error resilience, and progress tracking.
     """
     # 1. Initialize generator client
     generator = Generator(
         api_key=config.api.api_key,
         base_url=config.api.base_url,
-        api_type=config.api.api_type
+        api_type=config.api.api_type,
+        api_version=config.api.api_version,
+        azure_endpoint=config.api.azure_endpoint,
     )
 
     # 2. Load inputs
@@ -385,39 +431,74 @@ async def run_generation_pipeline_async(config: PipelineConfig) -> List[Dict[str
         logger.warning("No input records found to process.")
         return []
 
-    logger.info(f"Loaded {len(records)} records. Starting execution steps...")
+    total_loaded = len(records)
+    logger.info(f"Loaded {total_loaded} records. Preparing execution...")
 
     # Ensure output file directory exists
     jsonl_path = config.output.jsonl_path
     os.makedirs(os.path.dirname(os.path.abspath(jsonl_path)) or ".", exist_ok=True)
 
-    # 3. Process records in parallel with concurrency semaphore
+    # Check for existing records to support resuming
+    existing_count = 0
+    file_mode = "w"
+    resume_enabled = getattr(config.output, "resume", True)
+    if resume_enabled and os.path.exists(jsonl_path):
+        try:
+            with open(jsonl_path, "r", encoding="utf-8") as f:
+                existing_count = sum(1 for line in f if line.strip())
+            if existing_count > 0:
+                logger.info(f"Resume enabled: Found {existing_count} existing records in '{jsonl_path}'. Skipping first {existing_count} inputs.")
+                records = records[existing_count:]
+                file_mode = "a"
+        except Exception as e:
+            logger.warning(f"Failed to read existing output file for resume check: {e}. Overwriting file.")
+            file_mode = "w"
+
+    if not records:
+        logger.info("All records have already been processed according to existing output file!")
+        with open(jsonl_path, "r", encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    total_records = len(records)
     semaphore = asyncio.Semaphore(config.api.concurrency_limit)
     write_lock = asyncio.Lock()
-    
-    # Open the file in write mode to clear previous runs
+    stats = {"completed": 0, "success": 0, "errors": 0}
     processed_records = []
-    with open(jsonl_path, "w", encoding="utf-8") as f:
+
+    logger.info(
+        f"Running pipeline on {total_records} remaining records "
+        f"(Concurrency limit={config.api.concurrency_limit}, mode='{file_mode}')..."
+    )
+
+    with open(jsonl_path, file_mode, encoding="utf-8") as f:
         tasks = [
             process_record_pipeline(
                 record=record,
+                record_idx=existing_count + idx,
+                total_records=total_loaded,
                 steps=config.steps,
                 generator=generator,
                 config=config,
                 semaphore=semaphore,
                 output_file=f,
-                write_lock=write_lock
+                write_lock=write_lock,
+                stats=stats
             )
-            for record in records
+            for idx, record in enumerate(records)
         ]
 
-        logger.info(f"Running pipeline with concurrency limit={config.api.concurrency_limit}...")
-        # Use tqdm to show async progress bar
-        for task in tqdm.asyncio.tqdm.as_completed(tasks, total=len(records), desc="Generating dataset"):
-            res = await task
-            processed_records.append(res)
-            
-    logger.info(f"Generation phase complete. Wrote {len(processed_records)} records to {jsonl_path}")
+        # Process as completed with tqdm progress bar
+        for task in tqdm.asyncio.tqdm.as_completed(tasks, total=total_records, desc="Generating dataset"):
+            try:
+                res = await task
+                processed_records.append(res)
+            except Exception as e:
+                logger.error(f"Task execution encountered unhandled exception: {e}")
+
+    logger.info(
+        f"Generation phase complete. Processed {stats['completed']} items | "
+        f"Success: {stats['success']} | Errors: {stats['errors']} | File: {jsonl_path}"
+    )
     return processed_records
 
 

@@ -90,6 +90,8 @@ class OutputConfig:
     jsonl_path: str
     parquet_dir: str
     max_parquet_chunk_size_mb: float = field(default=20.0)
+    on_error: str = field(default="record")  # "record", "skip", or "raise"
+    resume: bool = field(default=True)       # resume from existing jsonl output if present
 
     def __post_init__(self):
         if not self.jsonl_path:
@@ -98,6 +100,8 @@ class OutputConfig:
             raise ValueError("output.parquet_dir cannot be empty")
         if self.max_parquet_chunk_size_mb <= 0:
             raise ValueError("output.max_parquet_chunk_size_mb must be greater than 0")
+        if self.on_error not in ("record", "skip", "raise"):
+            raise ValueError(f"output.on_error must be one of 'record', 'skip', or 'raise', got '{self.on_error}'")
 
 @dataclass
 class HuggingFaceConfig:
