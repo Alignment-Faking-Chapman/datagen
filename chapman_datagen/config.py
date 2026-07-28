@@ -7,11 +7,12 @@ from typing import List, Dict, Any, Optional
 class APIConfig:
     api_key: Optional[str] = field(default=None)
     base_url: str = field(default="https://api.openai.com/v1")
-    api_type: str = field(default="chat")  # "chat" or "completion"
+    api_type: str = field(default="chat")  # "chat", "completion", or "responses"
     model: str = field(default="gpt-4o-mini")
     temperature: float = field(default=0.7)
     max_tokens: int = field(default=1000)
     concurrency_limit: int = field(default=10)
+    enable_thinking: Optional[bool] = field(default=None)
 
     def __post_init__(self):
         # Fallback to env variables if not set
@@ -21,8 +22,8 @@ class APIConfig:
             self.base_url = os.environ.get("OPENAI_BASE_URL")
         
         # Validation
-        if self.api_type not in ("chat", "completion"):
-            raise ValueError(f"api_type must be either 'chat' or 'completion', got '{self.api_type}'")
+        if self.api_type not in ("chat", "completion", "responses"):
+            raise ValueError(f"api_type must be one of 'chat', 'completion', or 'responses', got '{self.api_type}'")
         if self.concurrency_limit <= 0:
             raise ValueError("concurrency_limit must be greater than 0")
 
@@ -70,6 +71,7 @@ class StepConfig:
     model: Optional[str] = field(default=None)
     temperature: Optional[float] = field(default=None)
     max_tokens: Optional[int] = field(default=None)
+    enable_thinking: Optional[bool] = field(default=None)
 
     def __post_init__(self):
         if self.type != "llm":

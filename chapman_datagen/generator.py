@@ -31,6 +31,7 @@ class Generator:
         max_tokens: int = 1000,
         max_retries: int = 5,
         initial_backoff: float = 1.0,
+        enable_thinking: Optional[bool] = None,
     ) -> dict[str, str]:
         """
         Executes a prompt generation using either Chat Completions or Text Completions API.
@@ -61,6 +62,12 @@ class Generator:
                     else:
                         chat_messages.append({"role": "user", "content": prompt})
 
+                    extra_body = {}
+                    if enable_thinking is not None:
+                        extra_body["chat_template_kwargs"] = {
+                            "enable_thinking": enable_thinking
+                        }
+
                     response = await self.client.chat.completions.create(
                         model=model,
                         messages=chat_messages,
@@ -68,6 +75,7 @@ class Generator:
                         max_tokens=max_tokens,
                         frequency_penalty=1.2,
                         presence_penalty=0.5,
+                        extra_body=extra_body if extra_body else None,
                     )
                     choice = response.choices[0]
                     message = choice.message
@@ -102,6 +110,92 @@ class Generator:
                     return {
                         "content": content,
                         "reasoning_content": ""
+                    }
+
+                elif self.api_type == "responses":
+                    input_payload = []
+                    if system_prompt:
+                        input_payload.append({"role": "system", "content": system_prompt})
+                    
+                    if messages:
+                        for msg in messages:
+                            input_payload.append({
+                                "role": msg.get("role", "user"),
+                                "content": msg.get("content", "")
+                            })
+                        last_content = input_payload[-1].get("content") if input_payload else None
+                        if prompt and prompt != last_content:
+                            input_payload.append({"role": "user", "content": prompt})
+                    else:
+                        input_payload.append({"role": "user", "content": prompt})
+
+                    extra_body = {}
+                    if enable_thinking is not None:
+                        extra_body["chat_template_kwargs"] = {
+                            "enable_thinking": enable_thinking
+                        }
+
+                    if hasattr(self.client, "responses"):
+                        kwargs = {
+                            "model": model,
+                            "input": input_payload,
+                            "temperature": temperature,
+                        }
+                        if max_tokens:
+                            kwargs["max_output_tokens"] = max_tokens
+                        if extra_body:
+                            kwargs["extra_body"] = extra_body
+
+                        response = await self.client.responses.create(**kwargs)
+                    else:
+                        body = {
+                            "model": model,
+                            "input": input_payload,
+                            "temperature": temperature,
+                            "max_output_tokens": max_tokens
+                        }
+                        if extra_body:
+                            body.update(extra_body)
+                        response = await self.client.post("/responses", cast_to=dict, body=body)
+
+                    content = ""
+                    reasoning_content = ""
+                    
+                    if isinstance(response, dict):
+                        raw_content = response.get("output_text") or response.get("output", "")
+                        if isinstance(raw_content, list):
+                            content = "".join([str(c) for c in raw_content])
+                        else:
+                            content = str(raw_content)
+                        reasoning_content = response.get("reasoning_content", "") or ""
+                    else:
+                        raw_content = getattr(response, "output_text", None)
+                        if raw_content is None:
+                            output = getattr(response, "output", [])
+                            if isinstance(output, str):
+                                raw_content = output
+                            elif isinstance(output, list):
+                                parts = []
+                                for item in output:
+                                    if hasattr(item, "content"):
+                                        for c in getattr(item, "content", []):
+                                            if hasattr(c, "text"):
+                                                parts.append(c.text)
+                                            elif isinstance(c, dict) and "text" in c:
+                                                parts.append(c["text"])
+                                    elif hasattr(item, "text"):
+                                        parts.append(item.text)
+                                    elif isinstance(item, str):
+                                        parts.append(item)
+                                raw_content = "".join(parts)
+                            else:
+                                raw_content = str(output)
+                        content = raw_content if raw_content is not None else str(response)
+                        reasoning_content = getattr(response, "reasoning_content", "") or ""
+
+                    return {
+                        "content": content or "",
+                        "reasoning_content": reasoning_content or ""
                     }
                 
                 else:

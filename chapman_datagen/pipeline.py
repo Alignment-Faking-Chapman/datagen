@@ -94,6 +94,8 @@ def load_inputs(config: PipelineConfig, generator: Generator) -> List[Dict[str, 
             f"Return ONLY the raw JSON (no markdown block, no explanation, no headers)."
         )
         
+        enable_thinking = config.api.enable_thinking
+        
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -102,13 +104,13 @@ def load_inputs(config: PipelineConfig, generator: Generator) -> List[Dict[str, 
         if loop and loop.is_running():
             # If loop is already running, run it in task
             future = asyncio.run_coroutine_threadsafe(
-                generator.generate(prompt, system_prompt=system_prompt, model=model),
+                generator.generate(prompt, system_prompt=system_prompt, model=model, enable_thinking=enable_thinking),
                 loop
             )
             response_dict = future.result()
         else:
             response_dict = asyncio.run(
-                generator.generate(prompt, system_prompt=system_prompt, model=model)
+                generator.generate(prompt, system_prompt=system_prompt, model=model, enable_thinking=enable_thinking)
             )
         response_text = response_dict["content"]
 
@@ -180,6 +182,7 @@ async def execute_step_for_record(
     global_model: str,
     global_temp: float,
     global_max_tokens: int,
+    global_enable_thinking: Optional[bool],
     semaphore: asyncio.Semaphore
 ) -> Dict[str, Any]:
     """
@@ -191,6 +194,7 @@ async def execute_step_for_record(
     model = step.model or global_model
     temp = step.temperature if step.temperature is not None else global_temp
     max_tokens = step.max_tokens if step.max_tokens is not None else global_max_tokens
+    enable_thinking = step.enable_thinking if step.enable_thinking is not None else global_enable_thinking
 
     if step.loop_field:
         # Loop mode: rewrite elements within a list field in place
@@ -250,7 +254,8 @@ async def execute_step_for_record(
                     messages=prefix_messages,  # Pass native messages directly to Chat API
                     model=model,
                     temperature=temp,
-                    max_tokens=max_tokens
+                    max_tokens=max_tokens,
+                    enable_thinking=enable_thinking
                 )
             duration = time.time() - start_time
 
@@ -308,7 +313,8 @@ async def execute_step_for_record(
                 system_prompt=formatted_system,
                 model=model,
                 temperature=temp,
-                max_tokens=max_tokens
+                max_tokens=max_tokens,
+                enable_thinking=enable_thinking
             )
             
             response_text = res_dict["content"]
@@ -350,6 +356,7 @@ async def process_record_pipeline(
             global_model=config.api.model,
             global_temp=config.api.temperature,
             global_max_tokens=config.api.max_tokens,
+            global_enable_thinking=config.api.enable_thinking,
             semaphore=semaphore
         )
     
