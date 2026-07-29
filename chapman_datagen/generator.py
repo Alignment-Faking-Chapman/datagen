@@ -7,7 +7,7 @@ from openai import AsyncOpenAI, RateLimitError, APIConnectionError, APIStatusErr
 logger = logging.getLogger(__name__)
 
 class Generator:
-    def __init__(self, api_key: Optional[str], base_url: str, api_type: str = "chat"):
+    def __init__(self, api_key: Optional[str], base_url: str, api_type: str = "chat", api_version: Optional[str] = None):
         self.api_type = api_type
         # Initialize client. If api_key is None, AsyncOpenAI will look up OPENAI_API_KEY from env automatically.
         self.client = AsyncOpenAI(

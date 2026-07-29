@@ -422,7 +422,6 @@ async def run_generation_pipeline_async(config: PipelineConfig) -> List[Dict[str
         base_url=config.api.base_url,
         api_type=config.api.api_type,
         api_version=config.api.api_version,
-        azure_endpoint=config.api.azure_endpoint,
     )
 
     # 2. Load inputs

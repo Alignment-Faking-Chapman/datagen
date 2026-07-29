@@ -13,6 +13,7 @@ class APIConfig:
     max_tokens: int = field(default=1000)
     concurrency_limit: int = field(default=10)
     enable_thinking: Optional[bool] = field(default=None)
+    api_version: Optional[str] = field(default=None)
 
     def __post_init__(self):
         # Fallback to env variables if not set
