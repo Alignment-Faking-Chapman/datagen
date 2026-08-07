@@ -27,8 +27,10 @@ class Generator:
         system_prompt: Optional[str] = None,
         messages: Optional[List[Dict[str, str]]] = None,
         model: str = "gpt-4o-mini",
-        temperature: float = 0.7,
-        max_tokens: int = 1000,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        frequency_penalty: Optional[float] = None,
+        presence_penalty: Optional[float] = None,
         max_retries: int = 5,
         initial_backoff: float = 1.0,
         enable_thinking: Optional[bool] = None,
@@ -68,15 +70,22 @@ class Generator:
                             "enable_thinking": enable_thinking
                         }
 
-                    response = await self.client.chat.completions.create(
-                        model=model,
-                        messages=chat_messages,
-                        temperature=temperature,
-                        max_tokens=max_tokens,
-                        frequency_penalty=1.2,
-                        presence_penalty=0.5,
-                        extra_body=extra_body if extra_body else None,
-                    )
+                    kwargs: Dict[str, Any] = {
+                        "model": model,
+                        "messages": chat_messages,
+                    }
+                    if temperature is not None:
+                        kwargs["temperature"] = temperature
+                    if max_tokens is not None:
+                        kwargs["max_tokens"] = max_tokens
+                    if frequency_penalty is not None:
+                        kwargs["frequency_penalty"] = frequency_penalty
+                    if presence_penalty is not None:
+                        kwargs["presence_penalty"] = presence_penalty
+                    if extra_body:
+                        kwargs["extra_body"] = extra_body
+
+                    response = await self.client.chat.completions.create(**kwargs)
                     choice = response.choices[0]
                     message = choice.message
                     content = message.content or ""
@@ -99,12 +108,20 @@ class Generator:
                     if system_prompt:
                         full_prompt = f"{system_prompt}\n\n{prompt}"
 
-                    response = await self.client.completions.create(
-                        model=model,
-                        prompt=full_prompt,
-                        temperature=temperature,
-                        max_tokens=max_tokens,
-                    )
+                    kwargs = {
+                        "model": model,
+                        "prompt": full_prompt,
+                    }
+                    if temperature is not None:
+                        kwargs["temperature"] = temperature
+                    if max_tokens is not None:
+                        kwargs["max_tokens"] = max_tokens
+                    if frequency_penalty is not None:
+                        kwargs["frequency_penalty"] = frequency_penalty
+                    if presence_penalty is not None:
+                        kwargs["presence_penalty"] = presence_penalty
+
+                    response = await self.client.completions.create(**kwargs)
                     choice = response.choices[0]
                     content = choice.text or ""
                     return {
@@ -139,10 +156,15 @@ class Generator:
                         kwargs = {
                             "model": model,
                             "input": input_payload,
-                            "temperature": temperature,
                         }
-                        if max_tokens:
+                        if temperature is not None:
+                            kwargs["temperature"] = temperature
+                        if max_tokens is not None:
                             kwargs["max_output_tokens"] = max_tokens
+                        if frequency_penalty is not None:
+                            kwargs["frequency_penalty"] = frequency_penalty
+                        if presence_penalty is not None:
+                            kwargs["presence_penalty"] = presence_penalty
                         if extra_body:
                             kwargs["extra_body"] = extra_body
 
@@ -151,9 +173,15 @@ class Generator:
                         body = {
                             "model": model,
                             "input": input_payload,
-                            "temperature": temperature,
-                            "max_output_tokens": max_tokens
                         }
+                        if temperature is not None:
+                            body["temperature"] = temperature
+                        if max_tokens is not None:
+                            body["max_output_tokens"] = max_tokens
+                        if frequency_penalty is not None:
+                            body["frequency_penalty"] = frequency_penalty
+                        if presence_penalty is not None:
+                            body["presence_penalty"] = presence_penalty
                         if extra_body:
                             body.update(extra_body)
                         response = await self.client.post("/responses", cast_to=dict, body=body)

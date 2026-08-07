@@ -193,8 +193,10 @@ async def execute_step_for_record(
     step: StepConfig,
     generator: Generator,
     global_model: str,
-    global_temp: float,
-    global_max_tokens: int,
+    global_temp: Optional[float],
+    global_max_tokens: Optional[int],
+    global_freq_penalty: Optional[float],
+    global_pres_penalty: Optional[float],
     global_enable_thinking: Optional[bool],
     semaphore: asyncio.Semaphore
 ) -> Dict[str, Any]:
@@ -207,6 +209,8 @@ async def execute_step_for_record(
     model = step.model or global_model
     temp = step.temperature if step.temperature is not None else global_temp
     max_tokens = step.max_tokens if step.max_tokens is not None else global_max_tokens
+    freq_penalty = step.frequency_penalty if step.frequency_penalty is not None else global_freq_penalty
+    pres_penalty = step.presence_penalty if step.presence_penalty is not None else global_pres_penalty
     enable_thinking = step.enable_thinking if step.enable_thinking is not None else global_enable_thinking
 
     if step.loop_field:
@@ -268,6 +272,8 @@ async def execute_step_for_record(
                     model=model,
                     temperature=temp,
                     max_tokens=max_tokens,
+                    frequency_penalty=freq_penalty,
+                    presence_penalty=pres_penalty,
                     enable_thinking=enable_thinking
                 )
             duration = time.time() - start_time
@@ -327,6 +333,8 @@ async def execute_step_for_record(
                 model=model,
                 temperature=temp,
                 max_tokens=max_tokens,
+                frequency_penalty=freq_penalty,
+                presence_penalty=pres_penalty,
                 enable_thinking=enable_thinking
             )
             
@@ -382,6 +390,8 @@ async def process_record_pipeline(
                 global_model=config.api.model,
                 global_temp=config.api.temperature,
                 global_max_tokens=config.api.max_tokens,
+                global_freq_penalty=config.api.frequency_penalty,
+                global_pres_penalty=config.api.presence_penalty,
                 global_enable_thinking=config.api.enable_thinking,
                 semaphore=semaphore
             )

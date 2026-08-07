@@ -9,8 +9,10 @@ class APIConfig:
     base_url: str = field(default="https://api.openai.com/v1")
     api_type: str = field(default="chat")  # "chat", "completion", or "responses"
     model: str = field(default="gpt-4o-mini")
-    temperature: float = field(default=0.7)
-    max_tokens: int = field(default=1000)
+    temperature: Optional[float] = field(default=None)
+    max_tokens: Optional[int] = field(default=None)
+    frequency_penalty: Optional[float] = field(default=None)
+    presence_penalty: Optional[float] = field(default=None)
     concurrency_limit: int = field(default=10)
     enable_thinking: Optional[bool] = field(default=None)
     api_version: Optional[str] = field(default=None)
@@ -72,6 +74,8 @@ class StepConfig:
     model: Optional[str] = field(default=None)
     temperature: Optional[float] = field(default=None)
     max_tokens: Optional[int] = field(default=None)
+    frequency_penalty: Optional[float] = field(default=None)
+    presence_penalty: Optional[float] = field(default=None)
     enable_thinking: Optional[bool] = field(default=None)
 
     def __post_init__(self):
