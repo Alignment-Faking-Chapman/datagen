@@ -154,7 +154,13 @@ def load_inputs(config: PipelineConfig, generator: Generator) -> List[Dict[str, 
     else:
         raise ValueError(f"Unknown input type: {input_cfg.type}")
 
+    if input_cfg.limit and input_cfg.limit > 0 and len(records) > input_cfg.limit:
+        logger.info(f"Applying input limit: restricting records from {len(records)} to {input_cfg.limit}.")
+        records = records[:input_cfg.limit]
+
     return records
+
+
 
 
 def extract_cot_from_text(text: str) -> tuple[str, str]:

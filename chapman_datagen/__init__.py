@@ -11,7 +11,7 @@ from chapman_datagen.generator import Generator
 from chapman_datagen.chunker import chunk_jsonl_to_parquet, write_parquet_chunks
 from chapman_datagen.uploader import upload_to_huggingface
 
-__version__ = "0.1.0"
+__version__ = "0.1.5"
 
 __all__ = [
     "PipelineConfig",
