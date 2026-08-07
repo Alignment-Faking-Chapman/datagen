@@ -37,6 +37,7 @@ def upload_to_huggingface(
             folder_path=folder_path,
             repo_id=repo_id,
             repo_type="dataset",
+            delete_patterns="*.parquet",
         )
     except Exception as e:
         logger.error(f"Failed to upload folder {folder_path} to Hugging Face: {e}")

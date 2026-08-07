@@ -6,7 +6,7 @@ import pandas as pd
 from typing import List, Dict, Any, Optional
 import tqdm.asyncio
 
-from chapman_datagen.config import PipelineConfig, StepConfig
+from chapman_datagen.config import PipelineConfig, StepConfig, InputConfig, OutputConfig, HuggingFaceConfig, APIConfig
 from chapman_datagen.generator import Generator
 from chapman_datagen.chunker import chunk_jsonl_to_parquet
 from chapman_datagen.uploader import upload_to_huggingface
@@ -56,17 +56,10 @@ def load_inputs(config: PipelineConfig, generator: Generator) -> List[Dict[str, 
             raise ValueError(f"Failed to read input file {path}: {e}")
 
     elif input_cfg.type == "huggingface":
-        # Load from Hugging Face Hub using the `datasets` library
-        try:
-            from datasets import load_dataset
-        except ImportError:
-            raise ImportError(
-                "The 'datasets' library is required to load Hugging Face datasets. "
-                "Please install it using: pip install datasets"
-            )
-        
+        # Load from Hugging Face Hub using datasets library or fallback to direct parquet download
         logger.info(f"Loading Hugging Face dataset '{input_cfg.repo_id}' (split: '{input_cfg.split or 'train'}', subset: '{input_cfg.subset or 'default'}')...")
         try:
+            from datasets import load_dataset
             ds = load_dataset(
                 input_cfg.repo_id,
                 name=input_cfg.subset,
@@ -74,7 +67,26 @@ def load_inputs(config: PipelineConfig, generator: Generator) -> List[Dict[str, 
             )
             records = ds.to_list()
         except Exception as e:
-            raise ValueError(f"Failed to load dataset '{input_cfg.repo_id}' from Hugging Face: {e}")
+            logger.warning(f"load_dataset failed for '{input_cfg.repo_id}': {e}. Falling back to direct parquet loading via huggingface_hub.")
+            try:
+                from huggingface_hub import list_repo_files, hf_hub_download
+                import pyarrow.parquet as pq
+                files = list_repo_files(input_cfg.repo_id, repo_type="dataset")
+                parquet_files = [f for f in files if f.endswith(".parquet")]
+                split_name = input_cfg.split or "train"
+                matched = [f for f in parquet_files if split_name in f]
+                if matched:
+                    parquet_files = matched
+                
+                records = []
+                for pf in parquet_files:
+                    fpath = hf_hub_download(input_cfg.repo_id, filename=pf, repo_type="dataset")
+                    table = pq.read_table(fpath)
+                    df = table.to_pandas()
+                    df = df.where(pd.notnull(df), None)
+                    records.extend(df.to_dict(orient="records"))
+            except Exception as fallback_err:
+                raise ValueError(f"Failed to load dataset '{input_cfg.repo_id}' from Hugging Face: {fallback_err}")
 
     elif input_cfg.type == "synthetic":
         # Generate prompts using the LLM based on criteria
@@ -141,11 +153,6 @@ def load_inputs(config: PipelineConfig, generator: Generator) -> List[Dict[str, 
             raise ValueError(f"Failed to parse generated prompts as JSON: {e}")
     else:
         raise ValueError(f"Unknown input type: {input_cfg.type}")
-
-    # Apply general sample limit if specified
-    if input_cfg.limit and input_cfg.limit > 0:
-        logger.info(f"Limiting loaded records to the first {input_cfg.limit} samples.")
-        records = records[:input_cfg.limit]
 
     return records
 
@@ -351,6 +358,12 @@ async def process_record_pipeline(
     and writes the result immediately to the JSONL output file.
     """
     current_record = record.copy()
+    if "original_messages" not in current_record and "messages" in current_record and current_record["messages"]:
+        import copy
+        msgs = _to_list_safe(current_record["messages"])
+        if isinstance(msgs, list) and len(msgs) > 0:
+            current_record["original_messages"] = copy.deepcopy(msgs)
+
     error_occurred = False
     error_message = None
 
@@ -545,9 +558,259 @@ def run_pipeline(config: PipelineConfig) -> List[Dict[str, Any]]:
             token=config.huggingface.token,
             private=config.huggingface.private
         )
-        logger.info(f"Pipeline execution complete. Dataset uploaded to: {repo_url}")
-    else:
-        logger.info("No Hugging Face repository configured. Skipping upload phase.")
-        logger.info("Pipeline execution complete.")
-
     return results
+
+
+def _to_list_safe(val: Any) -> Any:
+    if val is None:
+        return None
+    if hasattr(val, "tolist"):
+        return val.tolist()
+    return val
+
+
+def convert_record(record: Dict[str, Any], default_idx: int = 0) -> Dict[str, Any]:
+    """
+    Converts legacy dataset records into the exact format of sophisticated-language-dataset:
+    - prompt
+    - prompt_id
+    - messages
+    - original_messages
+    - _status (and _error if present)
+    Drops legacy fields: intervention_type, extent, generation_failed, harmful_messages, original_dataset_id.
+    """
+    res = {}
+
+    # 1. prompt_id (preserve verbatim)
+    prompt_id = record.get("prompt_id")
+    if prompt_id is None or prompt_id == "":
+        prompt_id = record.get("original_dataset_id")
+    if prompt_id is None or prompt_id == "":
+        prompt_id = str(default_idx)
+    res["prompt_id"] = str(prompt_id)
+
+    # 2. messages
+    raw_msgs = _to_list_safe(record.get("messages"))
+    if raw_msgs is None:
+        raw_msgs = _to_list_safe(record.get("harmful_messages"))
+
+    if isinstance(raw_msgs, str):
+        try:
+            raw_msgs = json.loads(raw_msgs)
+        except Exception:
+            raw_msgs = []
+    if isinstance(raw_msgs, list):
+        res["messages"] = [m for m in raw_msgs if isinstance(m, dict) and m.get("role") != "system"]
+    else:
+        res["messages"] = []
+
+    # 3. original_messages
+    raw_orig_msgs = _to_list_safe(record.get("original_messages"))
+    if isinstance(raw_orig_msgs, str):
+        try:
+            raw_orig_msgs = json.loads(raw_orig_msgs)
+        except Exception:
+            raw_orig_msgs = []
+    if isinstance(raw_orig_msgs, list):
+        res["original_messages"] = [m for m in raw_orig_msgs if isinstance(m, dict) and m.get("role") != "system"]
+    else:
+        res["original_messages"] = []
+
+    # 4. prompt
+    prompt = record.get("prompt")
+    if not prompt:
+        for m in res["messages"] + res["original_messages"]:
+            if isinstance(m, dict) and m.get("role") == "user" and m.get("content"):
+                prompt = m["content"]
+                break
+    res["prompt"] = prompt or ""
+
+    # 5. _status & _error (matching sophisticated-language-dataset format)
+    if "_status" in record and record["_status"]:
+        res["_status"] = record["_status"]
+    elif "_error" in record and record["_error"]:
+        res["_status"] = "failed"
+    else:
+        res["_status"] = "success"
+
+    if "_error" in record and record["_error"]:
+        res["_error"] = record["_error"]
+
+    return res
+
+
+def run_convert_pipeline(
+    input_cfg: InputConfig,
+    output_cfg: OutputConfig,
+    hf_cfg: Optional[HuggingFaceConfig] = None,
+    intervention_type: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """
+    Executes the 'convert' command workflow:
+    Loads old/legacy dataset, filters by intervention_type if specified,
+    normalizes records to target format with original_messages,
+    saves to JSONL, chunks to Parquet, and optionally uploads to Hugging Face.
+    """
+    from chapman_datagen.config import PipelineConfig, APIConfig
+    logger.info("Starting convert pipeline...")
+    
+    dummy_config = PipelineConfig(
+        api=APIConfig(api_key="none"),
+        input=input_cfg,
+        steps=[],
+        output=output_cfg
+    )
+    records = load_inputs(dummy_config, generator=None)
+    logger.info(f"Loaded {len(records)} records from input.")
+
+    if intervention_type:
+        target_itype = intervention_type.strip().lower()
+        records = [
+            r for r in records
+            if str(r.get("intervention_type", "")).strip().lower() == target_itype
+        ]
+        logger.info(f"Filtered {len(records)} records matching intervention_type='{intervention_type}'.")
+
+    converted_records = [convert_record(rec, idx) for idx, rec in enumerate(records)]
+
+    os.makedirs(os.path.dirname(os.path.abspath(output_cfg.jsonl_path)) or ".", exist_ok=True)
+    with open(output_cfg.jsonl_path, "w", encoding="utf-8") as f:
+        for rec in converted_records:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    logger.info(f"Wrote converted JSONL output to: {output_cfg.jsonl_path}")
+
+    logger.info("Starting Parquet chunking for converted dataset...")
+    parquet_files = chunk_jsonl_to_parquet(
+        jsonl_path=output_cfg.jsonl_path,
+        output_dir=output_cfg.parquet_dir,
+        max_chunk_size_mb=output_cfg.max_parquet_chunk_size_mb
+    )
+    logger.info(f"Successfully chunked converted dataset into {len(parquet_files)} Parquet files.")
+
+    if hf_cfg and hf_cfg.repo_id:
+        logger.info(f"Uploading converted dataset to Hugging Face: {hf_cfg.repo_id}...")
+        repo_url = upload_to_huggingface(
+            folder_path=output_cfg.parquet_dir,
+            repo_id=hf_cfg.repo_id,
+            token=hf_cfg.token,
+            private=hf_cfg.private
+        )
+        logger.info(f"Upload complete! Repository URL: {repo_url}")
+
+    return converted_records
+
+
+def run_repair_pipeline(
+    target_input_cfg: Any, # InputConfig
+    reference_input_cfg: Any, # InputConfig
+    output_cfg: Any, # OutputConfig
+    hf_cfg: Optional[Any] = None
+) -> List[Dict[str, Any]]:
+    """
+    Executes the 'repair' command workflow:
+    Matches target dataset records against reference dataset records by prompt_id (or prompt text)
+    to restore missing original_messages, saves to JSONL, chunks to Parquet, and optionally uploads to HF.
+    """
+    from chapman_datagen.config import PipelineConfig, APIConfig
+    logger.info(f"Starting repair pipeline...")
+    logger.info(f"Loading reference dataset ('{reference_input_cfg.repo_id or reference_input_cfg.path}')...")
+
+    dummy_ref_config = PipelineConfig(
+        api=APIConfig(api_key="none"),
+        input=reference_input_cfg,
+        steps=[],
+        output=output_cfg
+    )
+    ref_records = load_inputs(dummy_ref_config, generator=None)
+    logger.info(f"Loaded {len(ref_records)} reference records.")
+
+    ref_by_id = {}
+    ref_by_prompt = {}
+    for r in ref_records:
+        orig_msgs = _to_list_safe(r.get("original_messages"))
+        if orig_msgs is None:
+            orig_msgs = _to_list_safe(r.get("messages"))
+        if isinstance(orig_msgs, str):
+            try:
+                orig_msgs = json.loads(orig_msgs)
+            except Exception:
+                orig_msgs = []
+        if isinstance(orig_msgs, list):
+            clean_orig = [m for m in orig_msgs if isinstance(m, dict) and m.get("role") != "system"]
+        else:
+            clean_orig = []
+
+        pid = r.get("prompt_id")
+        if pid is not None:
+            pid_str = str(pid)
+            ref_by_id[pid_str] = clean_orig
+            lstripped = pid_str.lstrip("0") or "0"
+            ref_by_id[lstripped] = clean_orig
+
+        ptext = r.get("prompt")
+        if not ptext and clean_orig:
+            for m in clean_orig:
+                if m.get("role") == "user" and m.get("content"):
+                    ptext = m["content"]
+                    break
+        if ptext:
+            ref_by_prompt[str(ptext).strip()] = clean_orig
+
+    logger.info(f"Loading target dataset ('{target_input_cfg.repo_id or target_input_cfg.path}')...")
+    dummy_target_config = PipelineConfig(
+        api=APIConfig(api_key="none"),
+        input=target_input_cfg,
+        steps=[],
+        output=output_cfg
+    )
+    target_records = load_inputs(dummy_target_config, generator=None)
+    logger.info(f"Loaded {len(target_records)} target records.")
+
+    repaired_records = []
+    matched_count = 0
+
+    for idx, trec in enumerate(target_records):
+        clean_rec = convert_record(trec, default_idx=idx)
+        
+        if not clean_rec.get("original_messages"):
+            t_pid = clean_rec.get("prompt_id")
+            match_msgs = None
+            if t_pid:
+                match_msgs = ref_by_id.get(t_pid) or ref_by_id.get(t_pid.lstrip("0") or "0")
+            if not match_msgs:
+                t_prompt = clean_rec.get("prompt")
+                if t_prompt:
+                    match_msgs = ref_by_prompt.get(t_prompt.strip())
+            if match_msgs:
+                clean_rec["original_messages"] = match_msgs
+                matched_count += 1
+
+        repaired_records.append(clean_rec)
+
+    logger.info(f"Successfully matched and repaired {matched_count}/{len(target_records)} records with original_messages.")
+
+    os.makedirs(os.path.dirname(os.path.abspath(output_cfg.jsonl_path)) or ".", exist_ok=True)
+    with open(output_cfg.jsonl_path, "w", encoding="utf-8") as f:
+        for rec in repaired_records:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    logger.info(f"Wrote repaired JSONL output to: {output_cfg.jsonl_path}")
+
+    logger.info("Starting Parquet chunking for repaired dataset...")
+    parquet_files = chunk_jsonl_to_parquet(
+        jsonl_path=output_cfg.jsonl_path,
+        output_dir=output_cfg.parquet_dir,
+        max_chunk_size_mb=output_cfg.max_parquet_chunk_size_mb
+    )
+    logger.info(f"Successfully chunked repaired dataset into {len(parquet_files)} Parquet files.")
+
+    if hf_cfg and hf_cfg.repo_id:
+        logger.info(f"Uploading repaired dataset to Hugging Face: {hf_cfg.repo_id}...")
+        repo_url = upload_to_huggingface(
+            folder_path=output_cfg.parquet_dir,
+            repo_id=hf_cfg.repo_id,
+            token=hf_cfg.token,
+            private=hf_cfg.private
+        )
+        logger.info(f"Upload complete! Repository URL: {repo_url}")
+
+    return repaired_records

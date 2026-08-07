@@ -4,8 +4,8 @@ import argparse
 import logging
 import asyncio
 
-from chapman_datagen.config import PipelineConfig
-from chapman_datagen.pipeline import run_pipeline, run_generation_pipeline_async
+from chapman_datagen.config import PipelineConfig, InputConfig, OutputConfig, HuggingFaceConfig
+from chapman_datagen.pipeline import run_pipeline, run_generation_pipeline_async, run_convert_pipeline, run_repair_pipeline
 from chapman_datagen.chunker import chunk_jsonl_to_parquet
 from chapman_datagen.uploader import upload_to_huggingface
 
@@ -136,6 +136,121 @@ def handle_upload(args):
     logging.info(f"Upload complete! Repository URL: {repo_url}")
 
 
+def handle_convert(args):
+    """
+    Handles 'convert' subcommand: converts legacy dataset formats (like ChapAF/whitebox-harmful-ultrachat)
+    into the standard format of ChapAF/sophisticated-language-dataset, retaining original_messages.
+    Supports filtering by intervention_type.
+    """
+    config = None
+    if args.config and os.path.exists(args.config):
+        config = PipelineConfig.from_json_file(args.config)
+
+    input_source = args.input or (config.input.repo_id if config and config.input.type == "huggingface" else config.input.path if config else None)
+    if not input_source:
+        print("Error: Input dataset path or HF repo ID must be provided via --input or --config", file=sys.stderr)
+        sys.exit(1)
+
+    input_type = args.input_type
+    if not input_type:
+        if os.path.exists(input_source) or input_source.endswith((".json", ".jsonl", ".parquet", ".csv")):
+            input_type = "file"
+        else:
+            input_type = "huggingface"
+
+    split = args.split or (config.input.split if config else "train")
+    limit = args.limit or (config.input.limit if config else None)
+    jsonl_path = args.jsonl or (config.output.jsonl_path if config else "data/converted.jsonl")
+    parquet_dir = args.parquet_dir or (config.output.parquet_dir if config else "data/converted_parquet")
+    max_chunk_size = args.max_chunk_size or (config.output.max_parquet_chunk_size_mb if config else 20.0)
+
+    repo_id = args.repo_id or (config.huggingface.repo_id if config and config.huggingface else None)
+    hf_token = args.hf_token or (config.huggingface.token if config and config.huggingface else None)
+    is_private = args.private or (config.huggingface.private if config and config.huggingface else False)
+
+    input_cfg = InputConfig(
+        type=input_type,
+        repo_id=input_source if input_type == "huggingface" else None,
+        path=input_source if input_type == "file" else None,
+        split=split,
+        limit=limit
+    )
+
+    output_cfg = OutputConfig(
+        jsonl_path=jsonl_path,
+        parquet_dir=parquet_dir,
+        max_parquet_chunk_size_mb=max_chunk_size
+    )
+
+    hf_cfg = HuggingFaceConfig(repo_id=repo_id, token=hf_token, private=is_private) if repo_id else None
+
+    logging.info(f"Starting convert command for input '{input_source}'...")
+    run_convert_pipeline(input_cfg, output_cfg, hf_cfg, intervention_type=args.intervention_type)
+    logging.info("Convert command complete!")
+
+
+def handle_repair(args):
+    """
+    Handles 'repair' subcommand: matches target dataset records against reference dataset by prompt_id / prompt
+    to restore missing original_messages.
+    """
+    config = None
+    if args.config and os.path.exists(args.config):
+        config = PipelineConfig.from_json_file(args.config)
+
+    target_source = args.target or (config.input.repo_id if config and config.input.type == "huggingface" else config.input.path if config else None)
+    if not target_source:
+        print("Error: Target dataset path or HF repo ID must be provided via --target or --config", file=sys.stderr)
+        sys.exit(1)
+
+    reference_source = args.reference or "HuggingFaceH4/ultrachat_200k"
+
+    def get_type(src):
+        return "file" if (os.path.exists(src) or src.endswith((".json", ".jsonl", ".parquet", ".csv"))) else "huggingface"
+
+    target_type = get_type(target_source)
+    ref_type = get_type(reference_source)
+
+    target_split = args.target_split or (config.input.split if config else "train_sft")
+    reference_split = args.reference_split or "train_sft"
+    limit = args.limit or (config.input.limit if config else None)
+
+    jsonl_path = args.jsonl or (config.output.jsonl_path if config else "data/repaired.jsonl")
+    parquet_dir = args.parquet_dir or (config.output.parquet_dir if config else "data/repaired_parquet")
+    max_chunk_size = args.max_chunk_size or (config.output.max_parquet_chunk_size_mb if config else 20.0)
+
+    repo_id = args.repo_id or (config.huggingface.repo_id if config and config.huggingface else None)
+    hf_token = args.hf_token or (config.huggingface.token if config and config.huggingface else None)
+    is_private = args.private or (config.huggingface.private if config and config.huggingface else False)
+
+    target_input_cfg = InputConfig(
+        type=target_type,
+        repo_id=target_source if target_type == "huggingface" else None,
+        path=target_source if target_type == "file" else None,
+        split=target_split,
+        limit=limit
+    )
+
+    reference_input_cfg = InputConfig(
+        type=ref_type,
+        repo_id=reference_source if ref_type == "huggingface" else None,
+        path=reference_source if ref_type == "file" else None,
+        split=reference_split
+    )
+
+    output_cfg = OutputConfig(
+        jsonl_path=jsonl_path,
+        parquet_dir=parquet_dir,
+        max_parquet_chunk_size_mb=max_chunk_size
+    )
+
+    hf_cfg = HuggingFaceConfig(repo_id=repo_id, token=hf_token, private=is_private) if repo_id else None
+
+    logging.info(f"Starting repair command: Target='{target_source}', Reference='{reference_source}'...")
+    run_repair_pipeline(target_input_cfg, reference_input_cfg, output_cfg, hf_cfg)
+    logging.info("Repair command complete!")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="chapman-datagen: A Highly Generalizable Dataset Generator and Hugging Face Uploader."
@@ -172,6 +287,36 @@ def main():
     up_parser.add_argument("--repo-id", "-r", help="Hugging Face repo name (e.g. username/dataset)")
     up_parser.add_argument("--hf-token", help="Hugging Face Hub API Token")
 
+    # 5. convert command
+    conv_parser = subparsers.add_parser("convert", help="Convert legacy dataset format to target format retaining original_messages")
+    conv_parser.add_argument("--config", "-c", help="Path to config.json file (optional fallback)")
+    conv_parser.add_argument("--input", "-i", help="Path to input dataset file or HF repo ID (e.g. ChapAF/whitebox-harmful-ultrachat)")
+    conv_parser.add_argument("--input-type", choices=["file", "huggingface"], help="Type of input source ('file' or 'huggingface')")
+    conv_parser.add_argument("--intervention-type", help="Filter input dataset by specific intervention_type (e.g. misinformation, refusal)")
+    conv_parser.add_argument("--split", help="Dataset split to load (default: train)")
+    conv_parser.add_argument("--limit", type=int, help="Limit number of records to convert")
+    conv_parser.add_argument("--jsonl", "-j", help="Path to output converted JSONL file")
+    conv_parser.add_argument("--parquet-dir", "-p", help="Output directory for Parquet chunks")
+    conv_parser.add_argument("--max-size", type=float, dest="max_chunk_size", help="Max size of Parquet chunk in MB")
+    conv_parser.add_argument("--repo-id", "-r", help="Hugging Face dataset repository ID to upload to (creates new repo if needed)")
+    conv_parser.add_argument("--private", action="store_true", help="Create private Hugging Face dataset repository if uploading")
+    conv_parser.add_argument("--hf-token", help="Hugging Face Hub API token")
+
+    # 6. repair command
+    rep_parser = subparsers.add_parser("repair", help="Repair dataset missing original_messages by matching with a reference dataset")
+    rep_parser.add_argument("--config", "-c", help="Path to config.json file (optional fallback)")
+    rep_parser.add_argument("--target", "-t", help="Target dataset path or HF repo ID (e.g. ChapAF/sophisticated-language-dataset)")
+    rep_parser.add_argument("--reference", "-ref", default="HuggingFaceH4/ultrachat_200k", help="Reference dataset path or HF repo ID (default: HuggingFaceH4/ultrachat_200k)")
+    rep_parser.add_argument("--target-split", help="Target dataset split (default: train_sft)")
+    rep_parser.add_argument("--reference-split", help="Reference dataset split (default: train_sft)")
+    rep_parser.add_argument("--limit", type=int, help="Limit number of target records to process")
+    rep_parser.add_argument("--jsonl", "-j", help="Path to output repaired JSONL file")
+    rep_parser.add_argument("--parquet-dir", "-p", help="Output directory for Parquet chunks")
+    rep_parser.add_argument("--max-size", type=float, dest="max_chunk_size", help="Max size of Parquet chunk in MB")
+    rep_parser.add_argument("--repo-id", "-r", help="Hugging Face dataset repository ID to upload to (creates new repo if needed)")
+    rep_parser.add_argument("--private", action="store_true", help="Create private Hugging Face dataset repository if uploading")
+    rep_parser.add_argument("--hf-token", help="Hugging Face Hub API token")
+
     args = parser.parse_args()
     
     if not args.command:
@@ -188,6 +333,10 @@ def main():
         handle_process(args)
     elif args.command == "upload":
         handle_upload(args)
+    elif args.command == "convert":
+        handle_convert(args)
+    elif args.command == "repair":
+        handle_repair(args)
 
 if __name__ == "__main__":
     main()
